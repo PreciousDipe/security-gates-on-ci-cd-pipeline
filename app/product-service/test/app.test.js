@@ -57,6 +57,7 @@ describe('GET /products', () => {
     const res = await request(build({ cache })).get('/products');
     assert.equal(res.status, 200);
     assert.equal(res.body.source, 'database');
+    assert.equal(res.body.version, 'abc123');
     assert.deepEqual(res.body.products, PRODUCTS);
     assert.deepEqual(cache.calls[0], { op: 'set', key: CACHE_KEY, options: { EX: 60 } });
   });
@@ -69,6 +70,7 @@ describe('GET /products', () => {
     const res = await request(build({ db, cache })).get('/products');
     assert.equal(res.status, 200);
     assert.equal(res.body.source, 'cache');
+    assert.equal(res.body.version, 'abc123');
     assert.equal(db.calls.length, 0);
   });
 

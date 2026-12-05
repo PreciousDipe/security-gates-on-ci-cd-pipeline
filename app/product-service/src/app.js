@@ -41,11 +41,11 @@ function createApp({ db, cache, cacheTtlSeconds, version = 'dev', rateLimitPerMi
   app.get('/products', async (req, res, next) => {
     try {
       const cached = await cache.get(CACHE_KEY);
-      if (cached) return res.json({ source: 'cache', products: JSON.parse(cached) });
+      if (cached) return res.json({ source: 'cache', version, products: JSON.parse(cached) });
 
       const { rows } = await db.query('SELECT id, name, price FROM products ORDER BY id');
       await cache.set(CACHE_KEY, JSON.stringify(rows), { EX: cacheTtlSeconds });
-      res.json({ source: 'database', products: rows });
+      res.json({ source: 'database', version, products: rows });
     } catch (err) {
       next(err);
     }
