@@ -10,17 +10,6 @@ pod_security_level = "baseline"
 isolate_namespaces = true
 
 environments = {
-  dev = {
-    resource_quota = {
-      "requests.cpu"           = "2"
-      "requests.memory"        = "4Gi"
-      "limits.cpu"             = "8"
-      "limits.memory"          = "8Gi"
-      "pods"                   = "30"
-      "services.loadbalancers" = "2"
-      "persistentvolumeclaims" = "10"
-    }
-  }
   staging = {
     resource_quota = {
       "requests.cpu"           = "2"

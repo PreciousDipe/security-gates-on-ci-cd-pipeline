@@ -405,48 +405,6 @@ resource "aws_eks_pod_identity_association" "aws_load_balancer_controller" {
   tags = var.tags
 }
 
-data "aws_iam_policy_document" "external_dns" {
-  count = var.dns_zone_arn == null ? 0 : 1
-
-  statement {
-    actions   = ["route53:ChangeResourceRecordSets", "route53:ListResourceRecordSets"]
-    resources = [var.dns_zone_arn]
-  }
-
-  statement {
-    actions   = ["route53:ListHostedZones", "route53:ListTagsForResources"]
-    resources = ["*"]
-  }
-}
-
-resource "aws_iam_role" "external_dns" {
-  count = var.dns_zone_arn == null ? 0 : 1
-
-  name_prefix        = "${var.cluster_name}-extdns-"
-  assume_role_policy = local.pod_identity_trust_policy
-
-  tags = merge(var.tags, { Name = "${var.cluster_name}-external-dns" })
-}
-
-resource "aws_iam_role_policy" "external_dns" {
-  count = var.dns_zone_arn == null ? 0 : 1
-
-  name   = "route53"
-  role   = aws_iam_role.external_dns[0].id
-  policy = data.aws_iam_policy_document.external_dns[0].json
-}
-
-resource "aws_eks_pod_identity_association" "external_dns" {
-  count = var.dns_zone_arn == null ? 0 : 1
-
-  cluster_name    = aws_eks_cluster.this.name
-  namespace       = "external-dns"
-  service_account = "external-dns"
-  role_arn        = aws_iam_role.external_dns[0].arn
-
-  tags = var.tags
-}
-
 data "aws_iam_policy_document" "cert_manager_dns01" {
   count = var.dns_zone_arn == null ? 0 : 1
 

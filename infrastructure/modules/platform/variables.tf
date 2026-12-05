@@ -21,8 +21,8 @@ variable "environments" {
     default_limit   = optional(map(string), { cpu = "500m", memory = "512Mi" })
   }))
   validation {
-    condition     = alltrue([for name in keys(var.environments) : contains(["dev", "staging", "prod"], name)])
-    error_message = "environment namespaces must be dev, staging or prod."
+    condition     = alltrue([for name in keys(var.environments) : contains(["staging", "prod"], name)])
+    error_message = "environment namespaces must be staging or prod."
   }
 }
 
@@ -85,7 +85,7 @@ variable "gateway_api_version" {
 }
 
 variable "dns_zone_name" {
-  description = "Subdomain for app hostnames, inside the hosted zone dns_zone_id (null = no external-dns / Let's Encrypt)"
+  description = "Subdomain for app hostnames, inside the hosted zone dns_zone_id (null = no DNS records / Let's Encrypt)"
   type        = string
   default     = null
 }
@@ -100,12 +100,6 @@ variable "acme_email" {
   description = "Email registered with Let's Encrypt (set via TF_VAR_acme_email / ACME_EMAIL)"
   type        = string
   default     = ""
-}
-
-variable "external_dns_chart_version" {
-  description = "external-dns Helm chart version"
-  type        = string
-  default     = "1.22.0"
 }
 
 variable "gateway_name" {

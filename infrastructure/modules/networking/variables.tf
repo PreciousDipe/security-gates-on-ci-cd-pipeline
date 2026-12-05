@@ -1,9 +1,9 @@
 variable "environment" {
-  description = "Environment name (namespace, dev, staging, prod) - used in tags/naming"
+  description = "Environment name (namespace, staging, prod) - used in tags/naming"
   type        = string
   validation {
-    condition     = contains(["namespace", "dev", "staging", "prod"], var.environment)
-    error_message = "environment must be one of: namespace, dev, staging, prod."
+    condition     = contains(["namespace", "staging", "prod"], var.environment)
+    error_message = "environment must be one of: namespace, staging, prod."
   }
 }
 
@@ -37,7 +37,7 @@ variable "private_subnet_cidrs" {
 }
 
 variable "enable_nat_gateway" {
-  description = "Whether to provision a NAT Gateway for private subnet egress (cost lever: false in dev)"
+  description = "Whether to provision a NAT Gateway for private subnet egress"
   type        = bool
   default     = true
 }

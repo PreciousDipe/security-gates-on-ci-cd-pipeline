@@ -122,7 +122,7 @@ variable "admin_principal_arns" {
 }
 
 variable "namespace_access" {
-  description = "Namespace-scoped access entries, e.g. { dev-team = { principal_arn = \"...\", namespaces = [\"dev\"] } }"
+  description = "Namespace-scoped access entries, e.g. { qa-team = { principal_arn = \"...\", namespaces = [\"staging\"] } }"
   type = map(object({
     principal_arn = string
     namespaces    = list(string)
@@ -142,7 +142,7 @@ variable "tags" {
 }
 
 variable "dns_zone_arn" {
-  description = "Route 53 hosted zone external-dns and cert-manager may manage (null = no DNS roles)"
+  description = "Route 53 hosted zone cert-manager may write its temporary Let's Encrypt challenge records to (null = no DNS role)"
   type        = string
   default     = null
 }

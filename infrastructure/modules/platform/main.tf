@@ -162,6 +162,8 @@ resource "helm_release" "cert_manager" {
 
   values = [yamlencode({
     crds = { enabled = true }
+    # Check DNS-01 challenges through public resolvers, the way Let's Encrypt sees them
+    extraArgs = ["--dns01-recursive-nameservers-only", "--dns01-recursive-nameservers=8.8.8.8:53,1.1.1.1:53"]
   })]
 
   depends_on = [helm_release.aws_load_balancer_controller]
@@ -264,35 +266,6 @@ resource "helm_release" "nginx_gateway_fabric" {
   })]
 
   depends_on = [kubectl_manifest.gateway_api_crds, helm_release.aws_load_balancer_controller]
-}
-
-resource "helm_release" "external_dns" {
-  count = var.dns_zone_name == null ? 0 : 1
-
-  name             = "external-dns"
-  repository       = "https://kubernetes-sigs.github.io/external-dns/"
-  chart            = "external-dns"
-  version          = var.external_dns_chart_version
-  namespace        = "external-dns"
-  create_namespace = true
-  wait             = true
-
-  values = [yamlencode({
-    provider      = { name = "aws" }
-    sources       = ["gateway-httproute"]
-    policy        = "sync"
-    registry      = "txt"
-    txtOwnerId    = var.cluster_name
-    txtPrefix     = "extdns-"
-    domainFilters = [var.dns_zone_name]
-    serviceAccount = {
-      create = true
-      name   = "external-dns" # matches the Pod Identity association in the eks layer
-    }
-    env = [{ name = "AWS_DEFAULT_REGION", value = var.region }]
-  })]
-
-  depends_on = [helm_release.aws_load_balancer_controller]
 }
 
 resource "kubectl_manifest" "letsencrypt_issuer" {
@@ -435,4 +408,39 @@ resource "kubectl_manifest" "gateway" {
   })
 
   depends_on = [kubectl_manifest.gateway_proxy, kubectl_manifest.gateway_certificate]
+}
+
+# The Service NGINX Gateway Fabric creates for the Gateway; its NLB hostname is the CNAME target
+data "kubernetes_service_v1" "gateway" {
+  count = local.gateway ? 1 : 0
+
+  metadata {
+    name      = "${var.gateway_name}-nginx"
+    namespace = kubernetes_namespace_v1.gateway[0].metadata[0].name
+  }
+
+  depends_on = [kubectl_manifest.gateway]
+}
+
+locals {
+  gateway_hostname = try(data.kubernetes_service_v1.gateway[0].status[0].load_balancer[0].ingress[0].hostname, "")
+}
+
+# <namespace>.<dns_zone_name> CNAME -> gateway NLB, one per environment; nothing else is written to the zone
+resource "aws_route53_record" "app" {
+  for_each = local.gateway ? var.environments : {}
+
+  zone_id         = var.dns_zone_id
+  name            = "${each.key}.${var.dns_zone_name}"
+  type            = "CNAME"
+  ttl             = 300
+  records         = [local.gateway_hostname]
+  allow_overwrite = true
+
+  lifecycle {
+    precondition {
+      condition     = local.gateway_hostname != ""
+      error_message = "The gateway load balancer has no hostname yet. Wait a minute and run terraform apply again."
+    }
+  }
 }
