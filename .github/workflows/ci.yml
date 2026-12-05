@@ -1,0 +1,222 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [production, staging]
+  push:
+    branches: [production, staging]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  AWS_REGION: us-east-1
+  NODE_VERSION: "24"
+  TRIVY_IMAGE: aquasec/trivy:0.76.2
+  SEMGREP_IMAGE: semgrep/semgrep:1.186.0
+  HADOLINT_IMAGE: hadolint/hadolint:v2.15.1
+
+jobs:
+  # ---------------------------------------------------------------- CI: security gates
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [product-service, order-service]
+    defaults:
+      run:
+        working-directory: app/${{ matrix.service }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/${{ matrix.service }}/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: ESLint (any error or warning fails)
+        run: npm run lint
+      - name: Prettier format check
+        run: npm run format:check
+      - name: Dockerfile lint (hadolint)
+        run: docker run --rm -i "$HADOLINT_IMAGE" hadolint --ignore DL3018 - < Dockerfile
+
+  lint-manifests:
+    name: Lint and format check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.0
+      - name: helm lint for staging and prod
+        run: |
+          common=(--set images.registry=lint.local --set version=v1
+                  --set secrets.postgresUser=lint --set secrets.postgresPassword=lint --set secrets.redisPassword=lint)
+          helm lint k8s --strict --namespace staging -f k8s/values-staging.yaml "${common[@]}"
+          helm lint k8s --strict --namespace prod -f k8s/values-prod.yaml "${common[@]}" --set canary.canaryTag=v2 --set canary.weight=10
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+
+  test:
+    name: Unit tests with coverage report
+    needs: lint
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [product-service, order-service]
+    defaults:
+      run:
+        working-directory: app/${{ matrix.service }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: app/${{ matrix.service }}/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Tests with coverage (fails under 70%)
+        run: npm test
+      - name: Coverage summary
+        if: always()
+        env:
+          SERVICE: ${{ matrix.service }}
+        run: |
+          [ -f coverage/coverage-summary.json ] || exit 0
+          jq -r --arg s "$SERVICE" '.total | "### Coverage: \($s)\n| Lines | Statements | Functions | Branches |\n|---|---|---|---|\n| \(.lines.pct)% | \(.statements.pct)% | \(.functions.pct)% | \(.branches.pct)% |"' \
+            coverage/coverage-summary.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: coverage-${{ matrix.service }}
+          path: app/${{ matrix.service }}/coverage/
+          retention-days: 14
+
+  sast:
+    name: Security scan (SAST 'Semgrep')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Semgrep scan
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" \
+            semgrep scan --config p/default --config p/nodejs \
+            --json-output=semgrep.json --sarif-output=semgrep.sarif app
+      - name: Upload results to the Security tab
+        if: always()
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+      - name: "Gate: block on high or critical findings"
+        run: |
+          jq -r '.results[] | select(.extra.severity | IN("ERROR", "HIGH", "CRITICAL"))
+                 | "\(.extra.severity)\t\(.path):\(.start.line)\t\(.check_id)"' semgrep.json > blocking.txt
+          total=$(jq '.results | length' semgrep.json)
+          blocking=$(wc -l < blocking.txt)
+          echo "### SAST (Semgrep): $total findings, $blocking high/critical" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$blocking" -gt 0 ]; then
+            cat blocking.txt
+            sed 's/^/- /' blocking.txt >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::$blocking high or critical SAST findings"
+            exit 1
+          fi
+
+  dependency-audit:
+    name: Dependency vulnerability audit
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [product-service, order-service]
+    defaults:
+      run:
+        working-directory: app/${{ matrix.service }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: npm audit (fails on high or critical)
+        run: npm audit --audit-level=high
+
+  # ---------------------------------------------------------------- build, scan, push
+  build:
+    name: Docker image build and scan
+    needs: [lint-manifests, test, sast, dependency-audit]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        service: [product-service, order-service]
+    env:
+      SERVICE: ${{ matrix.service }}
+      TAG: ${{ github.sha }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build (multi-stage Dockerfile)
+        run: docker build --build-arg APP_VERSION="$TAG" -t "$SERVICE:$TAG" "app/$SERVICE"
+      - name: Trivy report (high + critical)
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache "$TRIVY_IMAGE" \
+            image --severity HIGH,CRITICAL --no-progress "$SERVICE:$TAG"
+      - name: "Gate: block on critical vulnerabilities"
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache "$TRIVY_IMAGE" \
+            image --severity CRITICAL --exit-code 1 --no-progress --quiet "$SERVICE:$TAG"
+          echo "### Image scan ($SERVICE): no critical vulnerabilities" >> "$GITHUB_STEP_SUMMARY"
+      - name: Sign in to AWS (OIDC, no stored keys)
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+      - name: Push to Amazon ECR with the commit SHA as tag
+        if: github.event_name != 'pull_request'
+        run: |
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+          if aws ecr describe-images --repository-name "$SERVICE" --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+            echo "$SERVICE:$TAG is already in ECR (tags are immutable), skipping the push"
+            exit 0
+          fi
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          docker tag "$SERVICE:$TAG" "$registry/$SERVICE:$TAG"
+          docker push "$registry/$SERVICE:$TAG"
+          echo "### Pushed \`$SERVICE:$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+

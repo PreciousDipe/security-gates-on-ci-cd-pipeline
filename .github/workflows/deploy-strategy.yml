@@ -1,0 +1,143 @@
+name: Deploy strategy (canary)
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Commit SHA to deploy (the image tag pushed by CI)
+        type: string
+        required: true
+      environment:
+        description: GitHub environment (production)
+        type: string
+        required: true
+      namespace:
+        description: Kubernetes namespace (prod)
+        type: string
+        required: true
+      url:
+        description: Public URL of the environment
+        type: string
+        required: true
+      rollback_drill:
+        description: Make the health check fail on purpose
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: us-east-1
+  CLUSTER_NAME: eks-microservice-platform
+  VERSION: ${{ inputs.version }}
+  NAMESPACE: ${{ inputs.namespace }}
+  APP_URL: ${{ inputs.url }}
+  ENVIRONMENT: ${{ inputs.environment }}
+  CANARY_STEPS: "10 50"
+  STEP_SECONDS: 60
+  HEALTH_SECONDS: 180
+
+jobs:
+  deploy:
+    name: canary -> ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: ${{ inputs.environment }}
+      url: ${{ inputs.url }}
+    concurrency:
+      group: deploy-${{ inputs.environment }}
+      cancel-in-progress: false
+    steps:
+      - name: Check the version is a full commit SHA
+        run: |
+          [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::version must be a 40-character commit SHA, got '$VERSION'"; exit 1; }
+
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.version }}
+          persist-credentials: false
+
+      - name: Sign in to AWS (OIDC, no stored keys)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.0
+
+      - name: Connect to the EKS cluster
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
+
+      - name: Write Helm values (registry + passwords from environment secrets)
+        env:
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+        run: |
+          for v in POSTGRES_USER POSTGRES_PASSWORD REDIS_PASSWORD; do
+            [ -n "${!v}" ] || { echo "::error::Secret $v is not set on the $ENVIRONMENT environment"; exit 1; }
+          done
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+          umask 077
+          jq -n --arg registry "$registry" --arg user "$POSTGRES_USER" --arg pg "$POSTGRES_PASSWORD" --arg redis "$REDIS_PASSWORD" \
+            '{images: {registry: $registry}, secrets: {postgresUser: $user, postgresPassword: $pg, redisPassword: $redis}}' \
+            > "$RUNNER_TEMP/values.json"
+          echo "VALUES_FILE=$RUNNER_TEMP/values.json" >> "$GITHUB_ENV"
+
+      - name: Start canary (0% traffic, tested directly)
+        id: deploy
+        run: bash scripts/canary-deploy.sh start "$NAMESPACE" "$VERSION"
+
+      - name: Canary analysis (10% then 50%, 60 s each)
+        if: steps.deploy.outputs.canary == 'true'
+        env:
+          STABLE_TAG: ${{ steps.deploy.outputs.stable_tag }}
+          ROLLBACK_DRILL: ${{ inputs.rollback_drill }}
+        run: |
+          for pct in $CANARY_STEPS; do
+            bash scripts/canary-deploy.sh weight "$NAMESPACE" "$pct"
+            bash scripts/health-check.sh "$APP_URL" "$VERSION,$STABLE_TAG" "$STEP_SECONDS"
+          done
+
+      - name: Promote canary to 100%
+        if: steps.deploy.outputs.canary == 'true'
+        run: bash scripts/canary-deploy.sh promote "$NAMESPACE"
+
+      - name: Smoke test (read-only)
+        run: bash scripts/smoke-test.sh "$APP_URL" "$VERSION" --read-only
+
+      - name: Health check after promotion (180 s)
+        run: bash scripts/health-check.sh "$APP_URL" "$VERSION" "$HEALTH_SECONDS"
+
+      - name: Automated rollback
+        id: rollback
+        if: failure() && steps.deploy.outputs.canary == 'true'
+        run: bash scripts/canary-deploy.sh rollback "$NAMESPACE"
+
+      - name: Release status
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/values.json"
+          bash scripts/canary-deploy.sh status "$NAMESPACE" || true
+
+      - name: Notify
+        if: always()
+        env:
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          JOB_STATUS: ${{ job.status }}
+          ROLLBACK: ${{ steps.rollback.outcome }}
+        run: |
+          status=failure
+          [ "$JOB_STATUS" = success ] && status=success
+          [ "$ROLLBACK" = success ] && status=rolled-back
+          bash scripts/notify.sh "$status" "$ENVIRONMENT" "$VERSION"

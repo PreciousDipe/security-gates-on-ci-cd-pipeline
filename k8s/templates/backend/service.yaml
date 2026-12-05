@@ -1,0 +1,26 @@
+{{- /*
+<name>-svc     the stable pods. Also used for service-to-service calls (order-service -> product-service).
+<name>-canary  the canary pods, only while a release is in progress. The HTTPRoute sends canary.weight % here.
+*/}}
+{{- range $name := list "product-service" "order-service" }}
+{{- range $t := include "shop.tracks" $ | fromJsonArray }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}{{ ternary "-svc" "-canary" (eq $t.track "stable") }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    {{- include "shop.componentLabels" (dict "name" $name "partOf" "app" "tier" "backend" "ctx" $) | nindent 4 }}
+    track: {{ $t.track }}
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: {{ $name }}
+    track: {{ $t.track }}
+  ports:
+    - name: http
+      port: {{ $.Values.backend.port }}
+      targetPort: http
+{{- end }}
+{{- end }}

@@ -1,0 +1,113 @@
+name: Deploy staging
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [staging]
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-staging:
+    name: Deploy staging
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    environment:
+      name: staging
+      url: https://staging.microservice-shop.preciousdipe.name.ng
+    concurrency:
+      group: deploy-staging
+      cancel-in-progress: false
+    env:
+      AWS_REGION: us-east-1
+      CLUSTER_NAME: eks-microservice-platform
+      NAMESPACE: staging
+      APP_URL: https://staging.microservice-shop.preciousdipe.name.ng
+      VERSION: ${{ github.event.workflow_run.head_sha }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+
+      - name: Sign in to AWS (OIDC, no stored keys)
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.0
+
+      - name: Connect to the EKS cluster
+        run: aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
+
+      - name: Write Helm values (registry + passwords from environment secrets)
+        env:
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          REDIS_PASSWORD: ${{ secrets.REDIS_PASSWORD }}
+        run: |
+          for v in POSTGRES_USER POSTGRES_PASSWORD REDIS_PASSWORD; do
+            [ -n "${!v}" ] || { echo "::error::Secret $v is not set on the staging environment"; exit 1; }
+          done
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.$AWS_REGION.amazonaws.com"
+          umask 077
+          jq -n --arg registry "$registry" --arg user "$POSTGRES_USER" --arg pg "$POSTGRES_PASSWORD" --arg redis "$REDIS_PASSWORD" \
+            '{images: {registry: $registry}, secrets: {postgresUser: $user, postgresPassword: $pg, redisPassword: $redis}}' \
+            > "$RUNNER_TEMP/values.json"
+
+      - name: Helm upgrade --install (k8s chart -> staging namespace)
+        run: |
+          helm upgrade --install microservice-shop k8s -n "$NAMESPACE" \
+            -f k8s/values-staging.yaml -f "$RUNNER_TEMP/values.json" \
+            --set-string version="$VERSION" \
+            --rollback-on-failure --wait --timeout 10m --history-max 20
+          rm -f "$RUNNER_TEMP/values.json"
+
+      - name: Release status
+        if: always()
+        run: |
+          helm status microservice-shop -n "$NAMESPACE" || true
+          kubectl -n "$NAMESPACE" get pods,svc,httproute,hpa || true
+
+      - name: Smoke test
+        run: bash scripts/smoke-test.sh "$APP_URL" "$VERSION"
+
+      - name: Set up k6
+        uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+
+      - name: Performance test (k6)
+        run: |
+          k6 run -e BASE_URL="$APP_URL" tests/k6/load-test.js
+          cat k6-summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notify
+        if: always()
+        env:
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          rm -f "$RUNNER_TEMP/values.json"
+          bash scripts/notify.sh "$([ "$JOB_STATUS" = success ] && echo success || echo failure)" staging "$VERSION"
+
+      - name: Upload k6 results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: k6-staging
+          path: k6-summary.*
+          if-no-files-found: ignore
+          retention-days: 14

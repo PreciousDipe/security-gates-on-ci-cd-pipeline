@@ -1,0 +1,38 @@
+name: Deploy production
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [production]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Commit SHA on the production branch to deploy (e.g. an older one to roll back by hand)
+        type: string
+        required: true
+      rollback_drill:
+        description: "Rollback drill: make the production health check fail on purpose"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-production:
+    name: Deploy production
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+    uses: ./.github/workflows/deploy-strategy.yml
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+    with:
+      version: ${{ github.event.workflow_run.head_sha || inputs.version }}
+      environment: production
+      namespace: prod
+      url: https://prod.microservice-shop.preciousdipe.name.ng
+      rollback_drill: ${{ inputs.rollback_drill == true || contains(github.event.workflow_run.head_commit.message, '[rollback-drill]') }}
