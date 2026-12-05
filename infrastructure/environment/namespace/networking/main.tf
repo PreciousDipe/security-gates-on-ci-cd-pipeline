@@ -31,12 +31,10 @@ module "networking" {
   private_subnet_tags = { "kubernetes.io/role/internal-elb" = "1" }
 }
 
-# Delegated from the parent domain's account with an NS record (see output dns_name_servers)
-resource "aws_route53_zone" "this" {
-  count = var.dns_zone_name == "" ? 0 : 1
+# Existing hosted zone of the root domain; app records are created inside it under dns_zone_name
+data "aws_route53_zone" "parent" {
+  count = var.parent_zone_name == "" ? 0 : 1
 
-  name          = var.dns_zone_name
-  force_destroy = true
-
-  tags = merge(local.common_tags, { Name = var.dns_zone_name })
+  name         = var.parent_zone_name
+  private_zone = false
 }

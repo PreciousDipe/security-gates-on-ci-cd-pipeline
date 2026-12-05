@@ -24,21 +24,16 @@ output "public_subnet_cidrs" {
 }
 
 output "dns_zone_name" {
-  description = "Delegated DNS zone for the platform (null when not configured)"
-  value       = one(aws_route53_zone.this[*].name)
+  description = "Subdomain the platform uses for app hostnames (null when not configured)"
+  value       = var.parent_zone_name == "" ? null : var.dns_zone_name
 }
 
 output "dns_zone_id" {
-  description = "Route 53 hosted zone ID"
-  value       = one(aws_route53_zone.this[*].zone_id)
+  description = "ID of the existing Route 53 hosted zone the app records are written to"
+  value       = one(data.aws_route53_zone.parent[*].zone_id)
 }
 
 output "dns_zone_arn" {
-  description = "Route 53 hosted zone ARN"
-  value       = one(aws_route53_zone.this[*].arn)
-}
-
-output "dns_name_servers" {
-  description = "Add these as the NS record for dns_zone_name in the parent domain's account"
-  value       = one(aws_route53_zone.this[*].name_servers)
+  description = "ARN of the existing Route 53 hosted zone the app records are written to"
+  value       = one(data.aws_route53_zone.parent[*].arn)
 }

@@ -41,8 +41,14 @@ variable "enable_nat_gateway" {
   default     = true
 }
 
+variable "parent_zone_name" {
+  description = "Existing public Route 53 hosted zone of the root domain, e.g. example.com (empty = no DNS)"
+  type        = string
+  default     = ""
+}
+
 variable "dns_zone_name" {
-  description = "Subdomain delegated to this account for the platform (empty = no hosted zone)"
+  description = "Subdomain inside parent_zone_name for the platform; apps get <namespace>.<dns_zone_name>"
   type        = string
   default     = ""
 }

@@ -85,13 +85,13 @@ variable "gateway_api_version" {
 }
 
 variable "dns_zone_name" {
-  description = "Delegated DNS zone for app hostnames (null = no external-dns / Let's Encrypt)"
+  description = "Subdomain for app hostnames, inside the hosted zone dns_zone_id (null = no external-dns / Let's Encrypt)"
   type        = string
   default     = null
 }
 
 variable "dns_zone_id" {
-  description = "Route 53 hosted zone ID of dns_zone_name"
+  description = "Existing Route 53 hosted zone (the root domain) that holds the dns_zone_name records"
   type        = string
   default     = null
 }
